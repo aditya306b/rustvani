@@ -49,6 +49,7 @@ const BRIDGE_PORT: u16 = 7396;
 const STT_PORT: u16 = 7397;
 const LLM_PORT: u16 = 7398;
 const PLIVO_API_PORT: u16 = 7399;
+const VARTALOOP_PORT: u16 = 7400;
 const TOKEN: &str = "sim-auth-token-not-a-real-plivo-token";
 const CONTROL: &str = "sim-control-token";
 const OUR_NUMBER: &str = "+912200000000";
@@ -232,6 +233,102 @@ async fn fake_stt(state: Arc<Mutex<SttState>>) {
 }
 
 // ---------------------------------------------------------------------------
+// Fake Vartaloop TTS WebSocket (documented protocol: many utterances per socket, served
+// in order; closing the socket stops synthesis). Audio is a voice-like tone, 70 ms per
+// character, made at 2x real time in 40 ms frames. Injected trouble, to test smooth playout:
+// the first utterance ever stalls 100 ms after its first frame (longer than one frame, under
+// the prebuffer), and every second utterance stalls 150 ms one second in.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct VtState {
+    connections: usize,
+    utterances: usize,
+    /// Utterances that arrived while an earlier one on the same socket was still being made.
+    queued_while_streaming: usize,
+    closed_mid_utterance: usize,
+    texts: Vec<String>,
+}
+
+async fn fake_vartaloop(state: Arc<Mutex<VtState>>) {
+    let listener = TcpListener::bind(("127.0.0.1", VARTALOOP_PORT)).await.unwrap();
+    loop {
+        let Ok((tcp, _)) = listener.accept().await else { continue };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+            state.lock().unwrap().connections += 1;
+            let (mut tx, mut rx) = ws.split();
+            let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let state = state.clone();
+                let busy = busy.clone();
+                tokio::spawn(async move {
+                    while let Some(Ok(m)) = rx.next().await {
+                        if let Message::Text(t) = m {
+                            let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.utterances += 1;
+                                s.texts.push(v["text"].as_str().unwrap_or("").to_string());
+                                if busy.load(Ordering::SeqCst) {
+                                    s.queued_while_streaming += 1;
+                                }
+                            }
+                            busy.store(true, Ordering::SeqCst);
+                            let _ = job_tx.send(v);
+                        }
+                    }
+                })
+            };
+            while let Some(v) = job_rx.recv().await {
+                let n = { state.lock().unwrap().utterances };
+                let rate = v["sample_rate"].as_u64().unwrap_or(24000) as usize;
+                let rid = v["request_id"].clone();
+                let text = v["text"].as_str().unwrap_or("").to_string();
+                let secs = (text.chars().count() as f64 * 0.07).max(0.4);
+                let total = (secs * rate as f64) as usize;
+                let frame = rate * 40 / 1000;
+                let _ = tx.send(Message::Text(json!({"type":"start","request_id":rid}).to_string().into())).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut i = 0usize;
+                let mut k = 0usize;
+                let mut ok = true;
+                while i < total {
+                    let len = frame.min(total - i);
+                    let pcm: Vec<u8> = (i..i + len)
+                        .flat_map(|j| {
+                            let t = j as f64 / rate as f64;
+                            let env = (t * 3.0 * std::f64::consts::PI).sin().abs() * 0.8 + 0.2;
+                            let v = env * (0.25 * (2.0 * std::f64::consts::PI * 180.0 * t).sin() + 0.1 * (2.0 * std::f64::consts::PI * 720.0 * t).sin());
+                            ((v * 32767.0 * 0.6) as i16).to_le_bytes()
+                        })
+                        .collect();
+                    if tx.send(Message::Binary(pcm.into())).await.is_err() {
+                        ok = false;
+                        break;
+                    }
+                    k += 1;
+                    i += len;
+                    let stall = if n == 1 && k == 1 { 100 } else if n % 2 == 0 && k == 25 { 150 } else { 20 };
+                    tokio::time::sleep(Duration::from_millis(stall)).await;
+                }
+                if !ok {
+                    state.lock().unwrap().closed_mid_utterance += 1;
+                    break;
+                }
+                let _ = tx.send(Message::Text(json!({"type":"end","request_id":rid,"audio_s":secs}).to_string().into())).await;
+                if job_rx.is_empty() {
+                    busy.store(false, Ordering::SeqCst);
+                }
+            }
+            reader.abort();
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Fake OpenAI-compatible LLM — scripted replies, streamed like Gemini's endpoint
 // ---------------------------------------------------------------------------
 
@@ -350,6 +447,9 @@ struct Leg {
     latency: Vec<Value>,
     play_messages: usize,
     bad_messages: Vec<String>,
+    /// When the agent's audio ran out (to measure holes when more arrives).
+    dry_since: Option<f64>,
+    playback_gaps_ms: Vec<u64>,
 }
 
 impl Leg {
@@ -389,6 +489,12 @@ async fn run_leg(ws_url: &str, steps: &[(&str, &str, f64)], stt: Arc<Mutex<SttSt
                             l.bad_messages.push(t.to_string());
                         }
                         l.play_messages += 1;
+                        if let Some(d) = l.dry_since.take() {
+                            let gap = l.now() - d;
+                            if (0.04..=1.5).contains(&gap) {
+                                l.playback_gaps_ms.push((gap * 1000.0).round() as u64);
+                            }
+                        }
                         if l.queue.is_empty() && l.agent_started_at.is_none() {
                             let now = l.now();
                             l.agent_started_at = Some(now);
@@ -408,6 +514,7 @@ async fn run_leg(ws_url: &str, steps: &[(&str, &str, f64)], stt: Arc<Mutex<SttSt
                         l.events.push(json!({"t": (now * 100.0).round() / 100.0, "event": "clearAudio", "dropped_s": (dropped * 100.0).round() / 100.0}));
                         l.queue.clear();
                         l.agent_started_at = None;
+                        l.dry_since = None;
                         let _ = out_tx.send(json!({"event":"clearedAudio","sequenceNumber":0,"streamId":stream_id}).to_string());
                     }
                     _ => l.bad_messages.push(t.to_string()),
@@ -437,6 +544,10 @@ async fn run_leg(ws_url: &str, steps: &[(&str, &str, f64)], stt: Arc<Mutex<SttSt
                 }
                 if l.queue.is_empty() {
                     l.agent_started_at = None;
+                    if !out.is_empty() {
+                        // ran dry inside this tick: the hole starts at the end of what played
+                        l.dry_since = Some(l.now() - (160 - out.len()) as f64 / 8000.0);
+                    }
                 }
                 l.agent.extend_from_slice(&out);
                 l.agent.extend(std::iter::repeat(0xFFu8).take(160 - out.len()));
@@ -525,6 +636,55 @@ async fn run_leg(ws_url: &str, steps: &[(&str, &str, f64)], stt: Arc<Mutex<SttSt
                 l.speech_end = Some(now);
                 l.last_talk_end = now;
             }
+            "blip" | "noise" => {
+                // While the agent talks (arg s into its audio): a lone short "haan" (a 0.35 s
+                // slice of real speech) or a 0.5 s burst of loud line noise. Neither should cut it.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let heard_before = leg.lock().unwrap().last_agent_audio;
+                while Instant::now() < deadline {
+                    let go = {
+                        let l = leg.lock().unwrap();
+                        l.closed || matches!(l.agent_started_at, Some(s) if l.last_agent_audio > heard_before && l.now() - s >= arg)
+                    };
+                    if go {
+                        break;
+                    }
+                    tick!(noise_frame(&mut seed));
+                }
+                let frames: Vec<Vec<u8>> = if kind == "blip" {
+                    {
+                        let mut s = stt.lock().unwrap();
+                        s.current = Some("Haan.");
+                        s.returned = false;
+                    }
+                    let audio = wav_to_mulaw8k(&caller_dir.join(format!("{key}.wav")));
+                    let (a, b) = (3200usize.min(audio.len()), (3200 + 2800).min(audio.len()));
+                    audio[a..b].chunks(160).filter(|c| c.len() == 160).map(|c| c.to_vec()).collect()
+                } else {
+                    (0..25)
+                        .map(|_| {
+                            (0..160)
+                                .map(|_| {
+                                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                    linear_to_ulaw((((seed >> 33) % 16001) as i64 - 8000) as i16)
+                                })
+                                .collect()
+                        })
+                        .collect()
+                };
+                {
+                    let mut l = leg.lock().unwrap();
+                    let now = l.now();
+                    let q = l.queue.len() as f64 / 8000.0;
+                    l.events.push(json!({"t": (now * 100.0).round() / 100.0, "event": if kind == "blip" { "caller_blip" } else { "line_noise" }, "agent_audio_queued_s": (q * 100.0).round() / 100.0}));
+                }
+                for f in frames {
+                    tick!(f);
+                }
+                for _ in 0..40 {
+                    tick!(noise_frame(&mut seed));
+                }
+            }
             "silent" => {
                 let until = Instant::now() + Duration::from_secs_f64(arg);
                 while Instant::now() < until && !leg.lock().unwrap().closed {
@@ -548,6 +708,7 @@ async fn run_leg(ws_url: &str, steps: &[(&str, &str, f64)], stt: Arc<Mutex<SttSt
         "play_audio_messages": l.play_messages,
         "unexpected_messages": l.bad_messages,
         "turn_latency": l.latency,
+        "playback_gaps_ms": l.playback_gaps_ms,
         "events": l.events,
     });
     (summary, l.caller[..n].to_vec(), l.agent[..n].to_vec())
@@ -590,6 +751,7 @@ async fn wait_http(url: &str, secs: u64) -> bool {
 }
 
 struct Fakes {
+    vt: Arc<Mutex<VtState>>,
     stt: Arc<Mutex<SttState>>,
     llm: LlmLog,
     plivo: PlivoLog,
@@ -692,9 +854,22 @@ async fn scenario(name: &str, out: &Path, root: &Path, caller_dir: &Path, f: &Fa
         "max_duration" => (vec![("MAX_CALL_SECONDS", "25".into())], vec![("say", "rahul_hello", 0.0), ("silent", "", 120.0)]),
         "silence" => (vec![("SILENCE_PROMPT_SECONDS", "4".into()), ("SILENCE_PROMPTS_BEFORE_HANGUP", "2".into())], vec![("say", "rahul_hello", 0.0)]),
         "filler" => (vec![], vec![("say", "rahul_hello", 0.0), ("say", "rahul_bye", 0.0)]),
+        // Barge-in gate (BARGE_IN=medium) and smooth playout, with the warm Vartaloop socket.
+        "barge_gate" => (
+            vec![
+                ("TTS_PROVIDER", "vartaloop".into()),
+                ("VARTALOOP_URL", format!("ws://127.0.0.1:{VARTALOOP_PORT}")),
+                ("VARTALOOP_API_KEY", "sim-not-a-key".into()),
+                ("TTS_VOICE", "hx_bela".into()),
+                ("FILLER_AFTER_MS", "0".into()),
+                ("BARGE_IN", "medium".into()),
+            ],
+            vec![("say", "rahul_hello", 0.0), ("blip", "rahul_hello", 1.0), ("noise", "", 0.0), ("barge", "rahul_bye", 0.4)],
+        ),
         _ => panic!("unknown scenario {name}"),
     };
     *f.stt.lock().unwrap() = SttState::default();
+    *f.vt.lock().unwrap() = VtState::default();
     f.llm.lock().unwrap().clear();
     f.plivo.lock().unwrap().clear();
     FIRST_TOKEN_MS.store(if name == "filler" { 2600 } else { 350 }, Ordering::SeqCst);
@@ -781,6 +956,33 @@ async fn scenario(name: &str, out: &Path, root: &Path, caller_dir: &Path, f: &Fa
             checks.insert("first_audio_after_caller_ms", json!(first_lat));
             checks.insert("heard_something_before_llm_reply", json!(first_lat < 2600.0));
             checks.insert("filler_not_in_transcript", json!(agent_texts.iter().all(|t| !t.starts_with("Hmm") && t != "Ji." && t != "Achha.")));
+            checks.insert("end_reason_agent_hangup", json!(record["end_reason"] == "agent_hangup"));
+        }
+        "barge_gate" => {
+            let ev = leg["events"].as_array().cloned().unwrap_or_default();
+            let t_of = |name: &str| ev.iter().find(|e| e["event"] == name).and_then(|e| e["t"].as_f64());
+            let (blip, barge) = (t_of("caller_blip").unwrap_or(0.0), t_of("barge_in_start").unwrap_or(f64::MAX));
+            let clears: Vec<f64> = ev.iter().filter(|e| e["event"] == "clearAudio").filter_map(|e| e["t"].as_f64()).collect();
+            checks.insert("blip_and_noise_did_not_cut_agent", json!(blip > 0.0 && !clears.iter().any(|t| *t >= blip && *t < barge)));
+            let cut_after = clears.iter().find(|t| **t >= barge).map(|t| ((t - barge) * 1000.0).round());
+            checks.insert("real_interruption_cut_ms_after_speech_start", json!(cut_after));
+            checks.insert("real_interruption_cut_within_900ms", json!(cut_after.is_some_and(|ms| ms <= 900.0)));
+            checks.insert("llm_never_answered_lone_haan", json!(llm_reqs.iter().all(|r| r["messages"].as_array().and_then(|m| m.iter().rev().find(|x| x["role"] == "user")).and_then(|x| x["content"].as_str()).map(|t| t.trim() != "Haan.").unwrap_or(true))));
+            checks.insert("server_logged_accepted_cut", json!(events_named(&record, "barge_in_accepted").iter().any(|e| e["cut_agent"] == true)));
+            checks.insert("server_ignored_events", json!(events_named(&record, "barge_in_ignored")));
+            checks.insert("server_accepted_events", json!(events_named(&record, "barge_in_accepted")));
+            checks.insert("sim_playback_gaps_ms", leg["playback_gaps_ms"].clone());
+            checks.insert("no_playback_gap_over_40ms", json!(leg["playback_gaps_ms"].as_array().map(|g| g.is_empty()).unwrap_or(false)));
+            checks.insert("server_underruns_zero", json!(record["audio"]["underruns"] == 0));
+            checks.insert("server_audio", record["audio"].clone());
+            let vt = f.vt.lock().unwrap();
+            let sess = &record["vartaloop_session"];
+            let cancels = sess["cancels"].as_u64().unwrap_or(0) as usize;
+            checks.insert("vartaloop_connections", json!(vt.connections));
+            checks.insert("warm_socket_reused", json!(vt.connections >= 1 && vt.connections <= 1 + cancels && vt.utterances > vt.connections));
+            checks.insert("next_sentence_queued_while_one_streamed", json!(vt.queued_while_streaming >= 1));
+            checks.insert("vartaloop_session", sess.clone());
+            checks.insert("turn_timing", json!(events_named(&record, "turn_timing")));
             checks.insert("end_reason_agent_hangup", json!(record["end_reason"] == "agent_hangup"));
         }
         _ => {}
@@ -967,7 +1169,7 @@ async fn main() {
     let names: Vec<String> = {
         let a: Vec<String> = std::env::args().skip(1).collect();
         if a.is_empty() {
-            ["inbound", "max_duration", "silence", "filler", "outbound", "outbound_blocked"].iter().map(|s| s.to_string()).collect()
+            ["inbound", "max_duration", "silence", "filler", "outbound", "outbound_blocked", "barge_gate"].iter().map(|s| s.to_string()).collect()
         } else {
             a
         }
@@ -975,8 +1177,9 @@ async fn main() {
     let out = root.join("artifacts").join(format!("sim-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
     std::fs::create_dir_all(&out).unwrap();
 
-    let fakes = Fakes { stt: Arc::new(Mutex::new(SttState::default())), llm: Arc::new(Mutex::new(Vec::new())), plivo: Arc::new(Mutex::new(Vec::new())) };
+    let fakes = Fakes { vt: Arc::new(Mutex::new(VtState::default())), stt: Arc::new(Mutex::new(SttState::default())), llm: Arc::new(Mutex::new(Vec::new())), plivo: Arc::new(Mutex::new(Vec::new())) };
     tokio::spawn(fake_stt(fakes.stt.clone()));
+    tokio::spawn(fake_vartaloop(fakes.vt.clone()));
     let app = Router::new().route("/chat/completions", post(fake_llm)).with_state(fakes.llm.clone());
     let listener = TcpListener::bind(("127.0.0.1", LLM_PORT)).await.unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

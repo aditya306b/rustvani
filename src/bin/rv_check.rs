@@ -176,6 +176,63 @@ async fn gemini(prompt: &str) {
     );
 }
 
+/// Speaks `lines` one after another as a call would, and prints when each sentence's
+/// first audio arrived and whether playback (real time from the first chunk) would have
+/// had a hole. `session`: one warm socket with the next sentence queued at once;
+/// otherwise a new socket per sentence, strictly in turn (the old behaviour).
+async fn vartaloop_compare(session: bool, rate: u32, lines: &[&str]) {
+    let cfg = VartaloopTtsConfig { api_key: env("VARTALOOP_API_KEY"), sample_rate: rate, digits: Some("en".into()),
+        voice: std::env::var("TTS_VOICE").unwrap_or_else(|_| "hx_bela".into()), ..Default::default() };
+    let synth: Box<dyn TtsSynthesizer> = if session {
+        Box::new(rustvani::services::tts::VartaloopSession::start(cfg.clone()).expect("session"))
+    } else {
+        Box::new(VartaloopTts::new(cfg.clone()).expect("tts"))
+    };
+    if session {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await; // as at call start: connected before the first reply
+    }
+    let t0 = Instant::now();
+    let mut playout_end: Option<f64> = None;
+    let mut gaps = Vec::new();
+    let mut receivers = Vec::new();
+    if session {
+        for l in lines {
+            receivers.push((l.to_string(), Instant::now(), synth.synthesize_streaming(l, "hi", "", 1.0, rate).await.expect("synth")));
+        }
+    }
+    for (i, l) in lines.iter().enumerate() {
+        let (text, asked, mut rx) = if session {
+            receivers.remove(0)
+        } else {
+            (l.to_string(), Instant::now(), synth.synthesize_streaming(l, "hi", "", 1.0, rate).await.expect("synth"))
+        };
+        let mut first = None;
+        let mut bytes = 0usize;
+        while let Some(c) = rx.chunks.recv().await {
+            let c = c.expect("chunk");
+            let now = t0.elapsed().as_secs_f64();
+            if first.is_none() {
+                first = Some(asked.elapsed().as_millis());
+            }
+            let d = c.len() as f64 / (rx.rate as f64 * 2.0);
+            let start = match playout_end {
+                Some(e) if e > now => e,
+                Some(e) => {
+                    if i > 0 || bytes > 0 {
+                        gaps.push(((now - e) * 1000.0).round() as u64);
+                    }
+                    now
+                }
+                None => now,
+            };
+            playout_end = Some(start + d);
+            bytes += c.len();
+        }
+        println!("  s{i}: first audio {} ms after asked, {:.2} s audio, rate {}: {:?}", first.unwrap_or(0), bytes as f64 / (rate as f64 * 2.0), rx.rate, text);
+    }
+    println!("{}: playback holes (ms): {:?}", if session { "warm session + queue-ahead" } else { "new socket per sentence" }, gaps);
+}
+
 #[tokio::main]
 async fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -190,6 +247,12 @@ async fn main() {
         Some("vartaloop") => {
             let v = VartaloopTts::new(VartaloopTtsConfig { api_key: env("VARTALOOP_API_KEY"), ..Default::default() }).expect("VARTALOOP_API_KEY");
             tts(&v, &args[2], &args[3]).await
+        }
+        Some("vartaloop-compare") => {
+            let rate: u32 = args.get(2).and_then(|r| r.parse().ok()).unwrap_or(8000);
+            let lines = ["Namaste!", "Main Adi ki AI assistant bol rahi hoon.", "Ji, bataiye, kya message hai?"];
+            vartaloop_compare(false, rate, &lines).await;
+            vartaloop_compare(true, rate, &lines).await;
         }
         Some("plivo-stt") => {
             let h = PlivoSttHandler::new(PlivoSttConfig { auth_id: env("PLIVO_AUTH_ID"), auth_token: env("PLIVO_AUTH_TOKEN"), interim_results: true, ..Default::default() });

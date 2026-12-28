@@ -36,6 +36,6 @@ pub use sarvam_stream::{SarvamStreamTts, SarvamStreamTtsConfig};
 pub use synth::{Pcm, PcmChunks, TtsSynthesizer};
 pub use synth_handler::{SynthTtsConfig, SynthTtsHandler};
 #[cfg(feature = "tts-vartaloop")]
-pub use vartaloop::{VartaloopTts, VartaloopTtsConfig};
+pub use vartaloop::{VartaloopSession, VartaloopSessionStats, VartaloopTts, VartaloopTtsConfig};
 #[cfg(feature = "tts-pocket")]
 pub use pocket::{PocketTts, PocketTtsConfig};

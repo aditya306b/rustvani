@@ -45,12 +45,12 @@ use rustvani::frames::{ControlFrame, DataFrame, FrameHandler, FrameProcessor};
 use rustvani::serializers::plivo_signature::{parse_form, validate_v3_signature};
 use rustvani::serializers::{plivo_hang_up, PlivoCredentials, PlivoFrameSerializer, PlivoInputParams, PlivoStart};
 use rustvani::services::stt::{PlivoSttConfig, PlivoSttHandler, SonioxRegion, SonioxSttConfig, SonioxSttHandler};
-use rustvani::services::tts::{TtsSynthesizer, PocketTts, PocketTtsConfig, SynthTtsConfig, SynthTtsHandler, VartaloopTts, VartaloopTtsConfig};
-use rustvani::transport::websocket::{WebSocketParams, WebSocketTransport};
+use rustvani::services::tts::{TtsSynthesizer, PocketTts, PocketTtsConfig, SynthTtsConfig, SynthTtsHandler, VartaloopSession, VartaloopTts, VartaloopTtsConfig};
+use rustvani::transport::websocket::{PacingConfig, PlayoutStats, WebSocketParams, WebSocketTransport};
 use rustvani::transport::TransportParams;
 use rustvani::{
     shared_context, system_clock, AudioRawData, Frame, FrameDirection, FrameInner, LLMAssistantAggregator, LLMUserAggregator,
-    OpenAILLMConfig, OpenAILLMHandler, PipelineParams, PipelineTask, SileroVadNative, SystemFrame, VadParams,
+    OpenAILLMConfig, OpenAILLMHandler, PipelineParams, PipelineTask, SileroVadNative, SystemFrame, VadAnalyzer, VadParams,
 };
 
 const PIPELINE_RATE: u32 = 16_000;
@@ -112,6 +112,18 @@ struct Config {
     silence_prompts_before_hangup: u32,
     filler_after_ms: u64,
     filler_texts: Vec<String>,
+    // latency, barge-in and audio
+    barge: BargeCfg,
+    vad_stop_secs: f32,
+    audio_lead_ms: u64,
+    audio_prebuffer_ms: u64,
+    vartaloop_url: String,
+    tts_digits: String,
+    /// Rate the TTS is asked for and the pipeline's output runs at.
+    out_rate: u32,
+    tts_prefetch: usize,
+    llm_hedge_ms: u64,
+    llm_stall_ms: u64,
 }
 
 fn env(k: &str, d: &str) -> String {
@@ -173,12 +185,72 @@ impl Config {
             silence_prompts_before_hangup: env("SILENCE_PROMPTS_BEFORE_HANGUP", "2").parse().unwrap_or(2),
             filler_after_ms: env("FILLER_AFTER_MS", "1200").parse().unwrap_or(1200),
             filler_texts: env_list("FILLER_TEXTS", "Hmm.,Ji.,Achha."),
+            barge: BargeCfg::from_level(&env("BARGE_IN", "medium")),
+            vad_stop_secs: env("VAD_STOP_SECS", "0.6").parse().unwrap_or(0.6),
+            audio_lead_ms: env("AUDIO_LEAD_MS", "200").parse().unwrap_or(200),
+            audio_prebuffer_ms: env("AUDIO_PREBUFFER_MS", "80").parse().unwrap_or(80),
+            vartaloop_url: env("VARTALOOP_URL", "wss://api.vartaloop.ai/v1/tts/stream"),
+            tts_digits: env("TTS_DIGITS", "en"),
+            out_rate: env("TTS_SAMPLE_RATE", if env("TTS_PROVIDER", "pocket") == "vartaloop" { "8000" } else { "24000" }).parse().unwrap_or(TTS_RATE),
+            tts_prefetch: env("TTS_PREFETCH", "1").parse().unwrap_or(1),
+            llm_hedge_ms: env("LLM_HEDGE_MS", "1800").parse().unwrap_or(1800),
+            llm_stall_ms: env("LLM_STALL_MS", "8000").parse().unwrap_or(8000),
         }
     }
 
     fn public_ws_base(&self) -> String {
         self.public_base_url.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1)
     }
+}
+
+/// How easily the caller's voice cuts the agent off (env `BARGE_IN`).
+///
+/// | level  | caller speech needed while the agent talks or a reply is pending | counts as speech  | lone "haan/hmm/ok" holds up to |
+/// |--------|------------------------------------------------------------------|-------------------|--------------------------------|
+/// | high   | none: every VAD start (0.25 s at confidence 0.5) cuts at once    | VAD confidence 0.5 | no guard (the old behaviour)   |
+/// | medium | 450 ms of continuous speech (gaps under 200 ms bridged)          | confidence >= 0.6 | 1000 ms of speech              |
+/// | low    | 800 ms of continuous speech                                      | confidence >= 0.7 | 1500 ms of speech              |
+///
+/// Speech that keeps going is never ignored: once the run reaches the guard's
+/// limit it cuts whatever the words are. When the agent is quiet and no reply
+/// is pending, every level starts the caller's turn at once, as before.
+#[derive(Clone, Copy, Debug)]
+struct BargeCfg {
+    level: &'static str,
+    min_speech_ms: f64,
+    confidence: f32,
+    gap_ms: f64,
+    backchannel_max_ms: f64,
+}
+
+impl BargeCfg {
+    fn from_level(l: &str) -> Self {
+        match l.trim().to_lowercase().as_str() {
+            "high" => Self { level: "high", min_speech_ms: 0.0, confidence: 0.5, gap_ms: 200.0, backchannel_max_ms: 0.0 },
+            "low" => Self { level: "low", min_speech_ms: 800.0, confidence: 0.7, gap_ms: 200.0, backchannel_max_ms: 1500.0 },
+            _ => Self { level: "medium", min_speech_ms: 450.0, confidence: 0.6, gap_ms: 200.0, backchannel_max_ms: 1000.0 },
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({ "level": self.level, "min_speech_ms": self.min_speech_ms, "confidence": self.confidence,
+                "gap_ms": self.gap_ms, "backchannel_max_ms": self.backchannel_max_ms })
+    }
+}
+
+/// True for a short acknowledgement that shouldn't cut the agent: "haan", "hmm", "ok", "ji", "achha"…
+fn is_backchannel(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "haan", "han", "ha", "haa", "haanji", "hanji", "hmm", "hm", "hmmm", "mm", "mhm", "uh", "huh", "ok", "okay", "okk", "ji", "jee",
+        "achha", "acha", "accha", "achchha", "theek", "thik", "hai", "right", "yes", "yeah", "yup", "sahi", "bilkul", "ho", "हाँ", "हां",
+        "हा", "हम्म", "हम", "जी", "ठीक", "है", "अच्छा", "ओके", "हाँजी", "हांजी", "बिल्कुल", "सही",
+    ];
+    let words: Vec<String> = text
+        .split(|c: char| c.is_whitespace() || ",.!?।-".contains(c))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    !words.is_empty() && words.len() <= 3 && words.iter().all(|w| WORDS.contains(&w.as_str()))
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +306,8 @@ struct App {
     /// Pre-made "Hmm."-style clips (PCM16 at TTS_RATE), played when the LLM is slow.
     fillers: Mutex<Vec<bytes::Bytes>>,
     http: reqwest::Client,
+    /// Each call opens its own warm Vartaloop socket with this.
+    vartaloop_cfg: Option<VartaloopTtsConfig>,
 }
 
 type Shared = Arc<App>;
@@ -410,6 +484,9 @@ async fn health(State(app): State<Shared>) -> Response {
         "outbound_ready": !(c.control_token.is_empty() || c.plivo_number.is_empty() || c.plivo_auth_id.is_empty() || c.public_base_url.is_empty()),
         "outbound_allowlist_size": c.outbound_allowlist.len(),
         "fillers": app.fillers.lock().unwrap().len(),
+        "barge_in": c.barge.level,
+        "tts_sample_rate": c.out_rate,
+        "audio_lead_ms": c.audio_lead_ms,
     }))
     .into_response()
 }
@@ -754,10 +831,117 @@ struct CallState {
     filler_seq: u64,
     silence_prompts: u32,
     end_hint: Option<&'static str>,
+    // --- barge-in gate
+    /// What is actually playing at Plivo (the paced sender's clock).
+    playout: Option<Arc<Mutex<PlayoutStats>>>,
+    /// Current run of caller speech (VAD windows at the barge confidence), ms.
+    run_ms: f64,
+    last_voiced: Option<Instant>,
+    /// A caller turn that started while the agent was busy, waiting to be judged.
+    barge: Option<Barge>,
+    // --- per-turn stage timing
+    raw_vad_stop_at: Option<Instant>,
+    stt_final_at: Option<Instant>,
+    llm_first_at: Option<Instant>,
+}
+
+struct Barge {
+    started: Instant,
+    accepted: bool,
+    /// Final text segments held back until the turn is judged.
+    held: Vec<Frame>,
+    held_text: String,
+    partial: String,
+    max_run_ms: f64,
+    agent_audible: bool,
+}
+
+impl CallState {
+    /// The agent is talking (by the playout clock) or a reply is on its way.
+    fn agent_busy(&self) -> (bool, bool) {
+        let audible = self.playout.as_ref().map(|p| p.lock().unwrap().playing(tokio::time::Instant::now())).unwrap_or(false)
+            || self.playback_until.is_some_and(|u| u > Instant::now() + Duration::from_millis(50));
+        (audible, self.awaiting_since.is_some_and(|a| a.elapsed() < Duration::from_secs(15)))
+    }
+}
+
+/// What the VAD probe asks the gate task to do.
+enum GateMsg {
+    Accept { cut: bool, held: Vec<Frame>, held_text: String, run_ms: f64, after_ms: f64, why: &'static str },
+}
+
+/// Wraps the Silero VAD: every 32 ms window it updates the caller's speech run and,
+/// when a turn is waiting to be judged (the caller started while the agent was busy),
+/// decides whether it is a real interruption.
+struct VadProbe {
+    inner: Arc<SileroVadNative>,
+    state: Arc<Mutex<CallState>>,
+    cfg: BargeCfg,
+    window_ms: f64,
+    tx: mpsc::UnboundedSender<GateMsg>,
+}
+
+#[async_trait]
+impl VadAnalyzer for VadProbe {
+    fn num_frames_required(&self) -> usize {
+        self.inner.num_frames_required()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    async fn voice_confidence(&self, audio: Vec<u8>) -> f32 {
+        let c = self.inner.voice_confidence(audio).await;
+        let now = Instant::now();
+        let msg = {
+            let mut s = self.state.lock().unwrap();
+            if c >= self.cfg.confidence {
+                s.run_ms += self.window_ms;
+                s.last_voiced = Some(now);
+            } else if s.last_voiced.map_or(true, |t| now.duration_since(t).as_secs_f64() * 1000.0 > self.cfg.gap_ms) {
+                s.run_ms = 0.0;
+            }
+            let run = s.run_ms;
+            let (audible, pending) = s.agent_busy();
+            let cfg = self.cfg;
+            match s.barge.as_mut() {
+                Some(b) if !b.accepted => {
+                    b.max_run_ms = b.max_run_ms.max(run);
+                    let after = now.duration_since(b.started).as_secs_f64() * 1000.0;
+                    let decide = |b: &mut Barge, cut: bool, why: &'static str| {
+                        b.accepted = true;
+                        Some(GateMsg::Accept { cut, held: std::mem::take(&mut b.held), held_text: b.held_text.clone(), run_ms: run, after_ms: after, why })
+                    };
+                    if !audible && !pending {
+                        // The agent finished meanwhile: an ordinary turn, nothing to cut.
+                        decide(b, false, "agent_finished")
+                    } else if run >= cfg.min_speech_ms {
+                        let words = if b.held_text.is_empty() { b.partial.clone() } else { format!("{} {}", b.held_text, b.partial) };
+                        if is_backchannel(&words) && run < cfg.backchannel_max_ms {
+                            None // a lone "haan"/"hmm" so far: keep listening
+                        } else {
+                            decide(b, true, "speech")
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(m) = msg {
+            let _ = self.tx.send(m);
+        }
+        c
+    }
 }
 
 struct Tap {
     role: &'static str,
+    out_rate: u32,
+    vad_stop_ms: u64,
+    barge: BargeCfg,
     t0: Instant,
     state: Arc<Mutex<CallState>>,
     push_tx: Arc<Mutex<Option<mpsc::Sender<(Frame, FrameDirection)>>>>,
@@ -786,6 +970,12 @@ impl FrameHandler for Tap {
         if direction != FrameDirection::Downstream {
             return processor.push_frame(frame, direction).await;
         }
+        if self.role == "in" {
+            if matches!(frame.inner, FrameInner::System(SystemFrame::VADUserStoppedSpeaking { .. })) {
+                self.state.lock().unwrap().raw_vad_stop_at = Some(Instant::now());
+            }
+            return processor.push_frame(frame, direction).await;
+        }
         if self.role == "stt" && matches!(frame.inner, FrameInner::System(SystemFrame::VADUserStoppedSpeaking { .. })) {
             let mut frame = frame;
             {
@@ -795,7 +985,26 @@ impl FrameHandler for Tap {
                 s.caller_stopped_at = Some(now);
                 s.caller_speaking = false;
                 s.last_activity = Some(now);
-                let ignored = s.turn_ignored;
+                // A turn that began while the agent was busy and never became a real
+                // interruption: its words are dropped (no reply, the agent carried on).
+                let barge_ignored = match s.barge.take() {
+                    Some(b) if !b.accepted => {
+                        let words = match &frame.inner {
+                            FrameInner::System(SystemFrame::VADUserStoppedSpeaking { transcript: Some(td), .. }) => td.text.clone(),
+                            _ => String::new(),
+                        };
+                        let words = format!("{} {}", b.held_text, words).trim().to_string();
+                        s.events.push(json!({ "t": t, "event": "barge_in_ignored", "speech_ms": b.max_run_ms.round(),
+                            "agent_audible": b.agent_audible, "text": words, "partial": b.partial }));
+                        true
+                    }
+                    _ => false,
+                };
+                if !barge_ignored {
+                    s.stt_final_at = Some(now);
+                    s.llm_first_at = None;
+                }
+                let ignored = s.turn_ignored || barge_ignored;
                 if let FrameInner::System(SystemFrame::VADUserStoppedSpeaking { transcript, .. }) = &mut frame.inner {
                     if ignored {
                         // Dropping the words leaves the aggregator an empty turn: no LLM run.
@@ -822,6 +1031,12 @@ impl FrameHandler for Tap {
             ("stt", FrameInner::Data(DataFrame::Transcription(td))) if td.finalized => {
                 let t = self.now();
                 let mut s = self.state.lock().unwrap();
+                if let Some(b) = s.barge.as_mut().filter(|b| !b.accepted) {
+                    // Not judged yet: hold the words; the gate releases them if the turn counts.
+                    b.held_text = format!("{} {}", b.held_text, td.text).trim().to_string();
+                    b.held.push(frame.clone());
+                    return Ok(());
+                }
                 if s.turn_ignored {
                     s.events.push(json!({ "t": t, "event": "caller_words_ignored", "text": td.text }));
                     return Ok(());
@@ -830,26 +1045,52 @@ impl FrameHandler for Tap {
                 s.transcript.push(json!({ "t": t, "role": "caller", "text": td.text, "segment": true }));
             }
             ("stt", FrameInner::System(SystemFrame::VADUserStartedSpeaking { .. })) => {
-                let t = self.now();
-                let now = Instant::now();
+                let interrupt_now = {
+                    let t = self.now();
+                    let now = Instant::now();
+                    let mut s = self.state.lock().unwrap();
+                    s.caller_speaking = true;
+                    s.caller_spoke = true;
+                    s.silence_prompts = 0;
+                    s.last_activity = Some(now);
+                    s.turn_ignored = s.opening_at.map_or(true, |o| now < o);
+                    let ignored = s.turn_ignored;
+                    let (audible, pending) = s.agent_busy();
+                    let gate = !ignored && (audible || pending) && self.barge.min_speech_ms > 0.0;
+                    let run = s.run_ms;
+                    s.events.push(if ignored {
+                        json!({ "t": t, "event": "caller_speech_start", "before_opening": true })
+                    } else {
+                        json!({ "t": t, "event": "caller_speech_start", "agent_audible": audible, "reply_pending": pending, "judged": gate })
+                    });
+                    if gate {
+                        s.barge = Some(Barge { started: now, accepted: false, held: Vec::new(), held_text: String::new(), partial: String::new(), max_run_ms: run, agent_audible: audible });
+                    } else {
+                        s.barge = None;
+                    }
+                    !ignored && !gate
+                };
+                processor.push_frame(frame, direction).await?;
+                if interrupt_now {
+                    // The agent is quiet (or BARGE_IN=high): the caller's turn starts at once.
+                    processor.broadcast_interruption().await?;
+                }
+                return Ok(());
+            }
+            ("stt", FrameInner::Data(DataFrame::Transcription(td))) if !td.finalized => {
                 let mut s = self.state.lock().unwrap();
-                s.caller_speaking = true;
-                s.caller_spoke = true;
-                s.silence_prompts = 0;
-                s.last_activity = Some(now);
-                s.turn_ignored = s.opening_at.map_or(true, |o| now < o);
-                let ignored = s.turn_ignored;
-                s.events.push(if ignored {
-                    json!({ "t": t, "event": "caller_speech_start", "before_opening": true })
-                } else {
-                    json!({ "t": t, "event": "caller_speech_start" })
-                });
+                if let Some(b) = s.barge.as_mut().filter(|b| !b.accepted) {
+                    b.partial = td.text.clone();
+                }
             }
             ("llm", FrameInner::Data(DataFrame::LLMText(text))) => {
                 // Strip [END] (it may arrive split over several tokens) before TTS sees it.
                 let out = {
                     let mut s = self.state.lock().unwrap();
                     s.last_activity = Some(Instant::now());
+                    if s.llm_first_at.is_none() && s.stt_final_at.is_some() {
+                        s.llm_first_at = Some(Instant::now());
+                    }
                     let mut buf = std::mem::take(&mut s.held);
                     buf.push_str(text);
                     if buf.contains(END_MARKER) {
@@ -913,6 +1154,22 @@ impl FrameHandler for Tap {
                         let ms = stop.elapsed().as_millis() as u64;
                         let t = self.now();
                         s.events.push(json!({ "t": t, "event": "first_agent_audio", "ms_after_caller_vad_stop": ms }));
+                        // Where the wait went, stage by stage (raw VAD stop is stop_secs after the last word).
+                        let now = Instant::now();
+                        let ms_between = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
+                            (Some(a), Some(b)) if b >= a => json!((b - a).as_millis() as u64),
+                            _ => Value::Null,
+                        };
+                        let (raw, stt, llm) = (s.raw_vad_stop_at, s.stt_final_at, s.llm_first_at);
+                        s.events.push(json!({ "t": t, "event": "turn_timing",
+                            "vad_stop_to_stt_final_ms": ms_between(raw, stt),
+                            "stt_final_to_llm_first_token_ms": ms_between(stt, llm),
+                            "llm_first_token_to_tts_audio_ms": ms_between(llm, Some(now)),
+                            "vad_stop_to_tts_audio_ms": ms_between(raw, Some(now)),
+                            "silence_before_vad_stop_ms": self.vad_stop_ms }));
+                        s.raw_vad_stop_at = None;
+                        s.stt_final_at = None;
+                        s.llm_first_at = None;
                     }
                 }
                 s.reply_audio_bytes += a.audio.len();
@@ -944,7 +1201,7 @@ impl FrameHandler for Tap {
                     s.awaiting_since = None;
                     s.last_activity = Some(Instant::now());
                     let played = s.reply_first_audio.take().map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-                    let total = s.reply_audio_bytes as f64 / (TTS_RATE as f64 * 2.0);
+                    let total = s.reply_audio_bytes as f64 / (self.out_rate as f64 * 2.0);
                     s.reply_audio_bytes = 0;
                     (s.end_requested, (total - played).max(0.0))
                 };
@@ -1006,7 +1263,7 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
     // caller hangs up the stream is already gone.
     let serializer = PlivoFrameSerializer::from_start(start, None, PlivoInputParams { auto_hang_up: false, ..Default::default() });
 
-    let vad = match SileroVadNative::new(PIPELINE_RATE) {
+    let silero = match SileroVadNative::new(PIPELINE_RATE) {
         Ok(v) => Arc::new(v),
         Err(e) => {
             log::error!("[{sid}] VAD init failed: {e}");
@@ -1014,6 +1271,16 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
             return;
         }
     };
+    let outbound = info.direction == "outbound";
+    let state = Arc::new(Mutex::new(CallState {
+        // Inbound: every caller turn counts. Outbound: none until the opening is spoken.
+        opening_at: (!outbound).then_some(t0),
+        last_activity: Some(Instant::now()),
+        ..CallState::default()
+    }));
+    let (gate_tx, mut gate_rx) = mpsc::unbounded_channel::<GateMsg>();
+    let window_ms = silero.num_frames_required() as f64 * 1000.0 / silero.sample_rate() as f64;
+    let vad: Arc<dyn VadAnalyzer> = Arc::new(VadProbe { inner: silero, state: state.clone(), cfg: app.cfg.barge, window_ms, tx: gate_tx });
     let transport = WebSocketTransport::new(
         &format!("Plivo-{sid}"),
         WebSocketParams {
@@ -1024,15 +1291,25 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
                 audio_in_passthrough: true,
                 audio_in_stream_on_start: true,
                 audio_out_enabled: true,
-                audio_out_sample_rate: Some(TTS_RATE),
+                audio_out_sample_rate: Some(app.cfg.out_rate),
                 audio_out_10ms_chunks: 2,
                 vad_analyzer: Some(vad),
-                vad_params: VadParams { confidence: 0.5, min_volume: 0.0, start_secs: 0.25, stop_secs: 0.6 },
+                vad_params: VadParams { confidence: 0.5, min_volume: 0.0, start_secs: 0.25, stop_secs: app.cfg.vad_stop_secs },
                 ..TransportParams::default()
             },
         },
     );
     transport.set_serializer(Box::new(serializer));
+    let playout = if app.cfg.audio_lead_ms > 0 {
+        transport.set_pacing(PacingConfig {
+            lead: Duration::from_millis(app.cfg.audio_lead_ms),
+            prebuffer: Duration::from_millis(app.cfg.audio_prebuffer_ms),
+            ..PacingConfig::default()
+        })
+    } else {
+        transport.playout_stats()
+    };
+    state.lock().unwrap().playout = (app.cfg.audio_lead_ms > 0).then(|| playout.clone());
 
     let stt = if app.cfg.stt_provider == "soniox" {
         SonioxSttHandler::new(SonioxSttConfig {
@@ -1050,32 +1327,49 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
             api_base: app.cfg.stt_base.clone(),
             languages: app.cfg.stt_languages.clone(),
             keyterms: app.cfg.stt_keyterms.clone(),
+            // Interim text lets the barge-in gate tell a lone "haan" from a real interruption.
+            interim_results: true,
             ..Default::default()
         })
         .into_processor()
     };
 
-    let outbound = info.direction == "outbound";
     let prompt = if info.prompt.is_empty() {
         app.prompt.replace("{owner}", &app.cfg.owner_name).replace("{caller}", &info.caller)
     } else {
         info.prompt.clone()
     };
     let context = shared_context(Some(prompt));
-    let llm = OpenAILLMHandler::new(OpenAILLMConfig {
+    let llm_handler = OpenAILLMHandler::new(OpenAILLMConfig {
         api_key: app.cfg.gemini_api_key.clone(),
         model: app.cfg.llm_model.clone(),
         base_url: app.cfg.llm_base_url.clone(),
         temperature: Some(0.6),
         reasoning_effort: Some("none".into()),
+        hedge_after_ms: (app.cfg.llm_hedge_ms > 0).then_some(app.cfg.llm_hedge_ms),
+        stall_timeout_ms: (app.cfg.llm_stall_ms > 0).then_some(app.cfg.llm_stall_ms),
         ..Default::default()
-    })
-    .into_processor();
+    });
+    // Open the HTTPS connection now, so the first turn doesn't pay the handshake.
+    tokio::spawn(llm_handler.warm_up());
+    let llm = llm_handler.into_processor();
 
-    let tts_cfg = SynthTtsConfig { voice: app.cfg.tts_voice.clone(), language: "hi".into(), sample_rate: TTS_RATE, ..Default::default() };
-    let tts = match &app.tts {
-        Tts::Pocket(p) => SynthTtsHandler::with_shared(p.clone(), tts_cfg).into_processor(),
-        Tts::Vartaloop(v) => SynthTtsHandler::with_shared(v.clone(), tts_cfg).into_processor(),
+    let tts_cfg = SynthTtsConfig { voice: app.cfg.tts_voice.clone(), language: "hi".into(), sample_rate: app.cfg.out_rate, ..Default::default() };
+    let mut vartaloop_stats = None;
+    let tts = match (&app.tts, &app.vartaloop_cfg) {
+        (Tts::Pocket(p), _) => SynthTtsHandler::with_shared(p.clone(), tts_cfg).into_processor(),
+        (Tts::Vartaloop(v), Some(vc)) => match VartaloopSession::start(vc.clone()) {
+            // One warm socket for the whole call; the next sentence is queued while one plays.
+            Ok(session) => {
+                vartaloop_stats = Some(session.stats_handle());
+                SynthTtsHandler::new(session, SynthTtsConfig { prefetch: app.cfg.tts_prefetch, ..tts_cfg }).into_processor()
+            }
+            Err(e) => {
+                log::warn!("[{sid}] Vartaloop session: {e}; one socket per sentence");
+                SynthTtsHandler::with_shared(v.clone(), tts_cfg).into_processor()
+            }
+        },
+        (Tts::Vartaloop(v), None) => SynthTtsHandler::with_shared(v.clone(), tts_cfg).into_processor(),
     };
     // Handles for pushing from outside the pipeline's own flow: fixed agent lines go out
     // from the LLM stage (so the llm tap strips [END] and records them, and the assistant
@@ -1083,27 +1377,32 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
     let llm_proc = llm.clone();
     let tts_proc = tts.clone();
 
-    let state = Arc::new(Mutex::new(CallState {
-        // Inbound: every caller turn counts. Outbound: none until the opening is spoken.
-        opening_at: (!outbound).then_some(t0),
-        last_activity: Some(Instant::now()),
-        ..CallState::default()
-    }));
     let push_slot: Arc<Mutex<Option<mpsc::Sender<(Frame, FrameDirection)>>>> = Arc::new(Mutex::new(None));
     let ending = Arc::new(AtomicBool::new(false));
     let tap = |role: &'static str| {
         FrameProcessor::new(
             &format!("tap-{role}"),
-            Box::new(Tap { role, t0, state: state.clone(), push_tx: push_slot.clone(), ending: ending.clone() }),
+            Box::new(Tap {
+                role,
+                out_rate: app.cfg.out_rate,
+                vad_stop_ms: (app.cfg.vad_stop_secs * 1000.0) as u64,
+                barge: app.cfg.barge,
+                t0,
+                state: state.clone(),
+                push_tx: push_slot.clone(),
+                ending: ending.clone(),
+            }),
             false,
         )
     };
 
+    let stt_tap = tap("stt");
     let task = PipelineTask::new(
         vec![
             transport.input(),
+            tap("in"),
             stt,
-            tap("stt"),
+            stt_tap.clone(),
             LLMUserAggregator::new(context.clone()),
             llm,
             tap("llm"),
@@ -1112,8 +1411,36 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
             tap("tts"),
             transport.output(),
         ],
-        PipelineParams { allow_interruptions: true, ..PipelineParams::default() },
+        // Interruptions are broadcast by the barge-in gate (stt tap and gate task), not by
+        // the user aggregator on every VAD start.
+        PipelineParams { allow_interruptions: false, ..PipelineParams::default() },
     );
+    // The gate: a caller turn judged a real interruption cuts the agent (clearAudio via the
+    // output transport) and its held words go on to the aggregator.
+    let gate = {
+        let state = state.clone();
+        let stt_tap = stt_tap.clone();
+        tokio::spawn(async move {
+            while let Some(GateMsg::Accept { cut, held, held_text, run_ms, after_ms, why }) = gate_rx.recv().await {
+                if cut {
+                    let _ = stt_tap.broadcast_interruption().await;
+                }
+                {
+                    let t = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+                    let mut s = state.lock().unwrap();
+                    s.events.push(json!({ "t": t, "event": "barge_in_accepted", "cut_agent": cut, "why": why,
+                        "speech_ms": run_ms.round(), "ms_after_vad_start": after_ms.round() }));
+                    if !held_text.is_empty() {
+                        s.turn_has_text = true;
+                        s.transcript.push(json!({ "t": t, "role": "caller", "text": held_text, "segment": true }));
+                    }
+                }
+                for f in held {
+                    let _ = stt_tap.push_frame(f, FrameDirection::Downstream).await;
+                }
+            }
+        })
+    };
     let push_tx = task.push_sender();
     *push_slot.lock().unwrap() = Some(push_tx.clone());
 
@@ -1230,7 +1557,7 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
                     }
                 };
                 if let Some(clip) = filler {
-                    let mut a = AudioRawData::new(clip, TTS_RATE, 1);
+                    let mut a = AudioRawData::new(clip, app.cfg.out_rate, 1);
                     a.transport_source = Some(FILLER_TAG.into());
                     let _ = tts_proc.push_frame(Frame::output_audio_raw(a), FrameDirection::Downstream).await;
                     continue;
@@ -1292,6 +1619,7 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
     };
     watchdog.abort();
     cap.abort();
+    gate.abort();
     app.active.fetch_sub(1, Ordering::SeqCst);
 
     let (transcript, events) = {
@@ -1316,6 +1644,10 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
         "tts": app.cfg.tts_provider,
         "llm": app.cfg.llm_model,
         "outcome": outcome,
+        "barge_in": app.cfg.barge.json(),
+        "audio": playout_json(&playout.lock().unwrap(), app.cfg.audio_lead_ms, app.cfg.audio_prebuffer_ms),
+        "vartaloop_session": vartaloop_stats.map(|v| { let v = v.lock().unwrap(); json!({ "connects_ms": v.connects_ms, "cancels": v.cancels, "utterances": v.utterances, "errors": v.errors }) }),
+        "latency": latency_summary(&events),
         "transcript": transcript,
         "events": events,
     });
@@ -1328,6 +1660,29 @@ async fn handle_call(mut socket: WebSocket, app: Shared, sid: String, info: Call
         }
         Err(e) => log::error!("[{sid}] could not save call record: {e}"),
     }
+}
+
+fn playout_json(p: &PlayoutStats, lead_ms: u64, prebuffer_ms: u64) -> Value {
+    json!({
+        "paced": lead_ms > 0, "lead_ms": lead_ms, "prebuffer_ms": prebuffer_ms,
+        "audio_sent_ms": p.audio_sent_ms, "utterance_starts": p.starts,
+        "underruns": p.underrun_gaps_ms.len(), "underrun_gaps_ms": p.underrun_gaps_ms,
+        "interruptions": p.interruptions, "flushed_ms": p.flushed_ms, "max_ahead_ms": p.max_ahead_ms,
+    })
+}
+
+/// Median and max of each stage over the call's turns.
+fn latency_summary(events: &[Value]) -> Value {
+    let keys = ["vad_stop_to_stt_final_ms", "stt_final_to_llm_first_token_ms", "llm_first_token_to_tts_audio_ms", "vad_stop_to_tts_audio_ms"];
+    let mut out = serde_json::Map::new();
+    for k in keys {
+        let mut v: Vec<u64> = events.iter().filter(|e| e["event"] == "turn_timing").filter_map(|e| e[k].as_u64()).collect();
+        v.sort_unstable();
+        if !v.is_empty() {
+            out.insert(k.to_string(), json!({ "median": v[v.len() / 2], "max": v[v.len() - 1], "n": v.len() }));
+        }
+    }
+    Value::Object(out)
 }
 
 /// Pushes a fixed agent line (start, text, end) downstream from `proc`.
@@ -1366,12 +1721,13 @@ async fn render_fillers(app: &App) {
     let mut out = Vec::new();
     for text in &app.cfg.filler_texts {
         let r = match &app.tts {
-            Tts::Pocket(p) => p.synthesize(text, "hi", &app.cfg.tts_voice, 1.0, TTS_RATE).await,
-            Tts::Vartaloop(v) => v.synthesize(text, "hi", &app.cfg.tts_voice, 1.0, TTS_RATE).await,
+            Tts::Pocket(p) => p.synthesize(text, "hi", &app.cfg.tts_voice, 1.0, app.cfg.out_rate).await,
+            Tts::Vartaloop(v) => v.synthesize(text, "hi", &app.cfg.tts_voice, 1.0, app.cfg.out_rate).await,
         };
+        let want = app.cfg.out_rate;
         match r {
-            Ok(pcm) if pcm.rate == TTS_RATE && pcm.channels == 1 && !pcm.samples.is_empty() => out.push(pcm.samples),
-            Ok(pcm) => log::warn!("filler {text:?}: got {} Hz/{} ch, need {TTS_RATE} Hz mono; skipped", pcm.rate, pcm.channels),
+            Ok(pcm) if pcm.rate == want && pcm.channels == 1 && !pcm.samples.is_empty() => out.push(pcm.samples),
+            Ok(pcm) => log::warn!("filler {text:?}: got {} Hz/{} ch, need {want} Hz mono; skipped", pcm.rate, pcm.channels),
             Err(e) => log::warn!("filler {text:?}: {e}"),
         }
     }
@@ -1388,20 +1744,25 @@ async fn render_fillers(app: &App) {
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).format_timestamp_millis().init();
     let cfg = Config::from_env();
     if cfg.public_base_url.is_empty() {
         log::warn!("PUBLIC_BASE_URL is not set: signature checks will fail for every Plivo request");
     }
     let prompt = std::fs::read_to_string(&cfg.prompt_file)
         .unwrap_or_else(|e| panic!("cannot read PROMPT_FILE {}: {e}", cfg.prompt_file.display()));
+    let mut vartaloop_cfg = None;
     let tts = if cfg.tts_provider == "vartaloop" {
-        let v = VartaloopTts::new(VartaloopTtsConfig {
+        let vc = VartaloopTtsConfig {
             api_key: cfg.vartaloop_api_key.clone(),
+            url: cfg.vartaloop_url.clone(),
             voice: if cfg.tts_voice.is_empty() { "saanvi".into() } else { cfg.tts_voice.clone() },
+            sample_rate: cfg.out_rate,
+            digits: Some(cfg.tts_digits.clone()).filter(|d| !d.is_empty()),
             ..Default::default()
-        })
-        .expect("VARTALOOP_API_KEY is required for TTS_PROVIDER=vartaloop");
+        };
+        let v = VartaloopTts::new(vc.clone()).expect("VARTALOOP_API_KEY is required for TTS_PROVIDER=vartaloop");
+        vartaloop_cfg = Some(vc);
         Tts::Vartaloop(Arc::new(v))
     } else {
         let p = PocketTts::new(PocketTtsConfig {
@@ -1422,10 +1783,13 @@ async fn main() {
     };
     let addr = format!("{}:{}", cfg.host, cfg.port);
     log::info!(
-        "plivo_voice_server on {addr}: STT {}, LLM {}, TTS {}, public URL {}",
+        "plivo_voice_server on {addr}: STT {}, LLM {}, TTS {} at {} Hz, barge-in {}, audio lead {} ms, public URL {}",
         cfg.stt_provider,
         cfg.llm_model,
         cfg.tts_provider,
+        cfg.out_rate,
+        cfg.barge.level,
+        cfg.audio_lead_ms,
         if cfg.public_base_url.is_empty() { "NOT set" } else { &cfg.public_base_url }
     );
     if !cfg.plivo_number.is_empty() && !cfg.outbound_prefixes.iter().any(|p| cfg.plivo_number.trim_start_matches('+').starts_with(p.trim_start_matches('+'))) {
@@ -1444,6 +1808,7 @@ async fn main() {
         done: Mutex::new(HashMap::new()),
         fillers: Mutex::new(Vec::new()),
         http: reqwest::Client::new(),
+        vartaloop_cfg,
     });
     if app.cfg.filler_after_ms > 0 {
         render_fillers(&app).await;

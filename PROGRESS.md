@@ -160,3 +160,96 @@ Other env: `STT_PROVIDER=plivo|soniox`, `SONIOX_API_KEY`, `SONIOX_REGION=in`, `T
 `CALLS_DIR`, `PORT` (7392), `VERIFY_SIGNATURES`.
 
 Build times on this i3: trimmed lib 2m24s; release server 4m08s; full test run ~4 min.
+
+## Latency, barge-in and audio (28 Dec 2026, evening; background task bwhg5rw9…)
+
+Asked for after Adi's real test calls: replies too slow, barge-in too jumpy (stopped on a "haan",
+a cough or noise), audio must not stutter. Branch `plivo-soniox-vartaloop`, uncommitted unless noted
+at the end.
+
+### Where the time went (before)
+
+From the live call records and journal (17:16–18:08 calls, Vartaloop):
+
+| stage | measured |
+|---|---|
+| caller's last word → VAD stop (`stop_secs`) | 600 ms, fixed |
+| VAD stop → STT final (Plivo mayna) | 80–330 ms |
+| STT final → Gemini first token | 0.5–1.6 s typical, spikes 2.4 / 3.2 / 5.9 s; one call (17:50) never got an answer at all |
+| first sentence → Vartaloop first audio | 200–420 ms (a new WebSocket + TLS per sentence) |
+| `first_agent_audio` in the records (from STT final) | 1.1–1.9 s, spikes 2.4–5.9 s |
+
+Gemini sends its reply in 1–2 big chunks right after the first token, so starting TTS on the first
+clause instead of the first sentence would gain almost nothing; it was not done.
+
+### What changed
+
+- **Warm Vartaloop socket per call** (`VartaloopSession`, src/services/tts/vartaloop.rs). Opened when
+  the call starts, reused for every sentence; the next sentence is queued on it while the current one
+  still streams (`SynthTtsConfig::prefetch`, `TTS_PREFETCH=1`). On barge-in the socket is closed
+  (Vartaloop's documented cancel) and a new one opened at once. Real API, rv_check
+  `vartaloop-compare` (hx_bela, 8 kHz): **first audio 69 ms on the warm socket vs 275 ms on a fresh
+  one**; 2nd/3rd sentences queue behind and play with no hole.
+- **Vartaloop at 8 kHz** (`TTS_SAMPLE_RATE`, default 8000 for Vartaloop): their telephony output goes
+  straight to µ-law, no resampling here. `digits: "en"` is sent (`TTS_DIGITS`).
+- **Gemini:** the HTTPS connection is opened at call start (`warm_up`, so turn 1 doesn't pay the TLS
+  handshake); if no bytes come within `LLM_HEDGE_MS=1800` a second identical request is sent and the
+  first to answer wins (caps the multi-second spikes); a stream silent for `LLM_STALL_MS=8000` errors
+  out in the log instead of a mute call. The model is whatever `LLM_MODEL` says (the live .env was
+  switched to gemini-3.1-flash-lite at 19:03 by another chat; not touched here).
+- **Stage timing in every call record:** a `turn_timing` event per turn
+  (`vad_stop_to_stt_final_ms`, `stt_final_to_llm_first_token_ms`, `llm_first_token_to_tts_audio_ms`,
+  `vad_stop_to_tts_audio_ms`) and a `latency` summary (median/max) at the top of the record. Log
+  timestamps now have milliseconds. Note: the old `ms_after_caller_vad_stop` was measured from the STT
+  final, not the raw VAD stop.
+- **Barge-in gate, `BARGE_IN=low|medium|high`, default medium.** The user aggregator no longer cuts on
+  every VAD start (`allow_interruptions: false`); the server decides. A turn that starts while the agent
+  is audible (by the paced playout clock) or a reply is pending is judged by a VAD probe that sees
+  every 32 ms Silero window:
+
+  | level | needs, while agent busy | speech counts at | lone haan/hmm/ok/ji/achha holds up to |
+  |---|---|---|---|
+  | high | nothing (old behaviour: every VAD start cuts) | 0.5 | – |
+  | medium | 450 ms continuous speech (gaps < 200 ms bridged) | 0.6 | 1000 ms |
+  | low | 800 ms continuous speech | 0.7 | 1500 ms |
+
+  A real interruption is cut the moment the run reaches the threshold (clearAudio + TTS cancel);
+  speech that keeps going is never ignored (the backchannel hold ends at its limit whatever the
+  words). A turn that ends before qualifying is dropped: its words never reach Gemini and the agent
+  carries on (`barge_in_ignored` event with speech_ms and text). Accepted ones log
+  `barge_in_accepted` (speech_ms, ms after VAD start). The same gate covers the "reply pending" gap,
+  so a stray "hello" no longer restarts Gemini. Plivo STT interim results are now on (`interim_results`)
+  so the gate can see a lone "haan". When the agent is quiet, the caller's turn starts at once as before.
+- **Paced playout** (src/transport/websocket/axum_websocket_transport.rs, `PacingConfig`): audio goes
+  to Plivo on a real-time clock in 20 ms frames, at most `AUDIO_LEAD_MS=200` ahead, after an
+  `AUDIO_PREBUFFER_MS=80` prebuffer when starting from silence. Plivo holds only ~200 ms, so clearAudio
+  has little to flush, and the server knows what is really playing. Holes of 40–1500 ms in playback
+  are counted (`audio.underruns`, `audio.underrun_gaps_ms` in the record; 0 lead = old behaviour).
+- **Reply tails:** the output transport used to drop the last partial 20 ms chunk of every reply
+  (cut mid-waveform, a click); it is now faded over 2 ms, padded and sent.
+
+### Verified how
+
+- `cargo build` clean (no warnings in the changed files).
+- **Simulator, new scenario `barge_gate`** (artifacts/sim-20261228-194738/, fake Vartaloop speaking
+  the documented protocol, with a 100 ms stall after the first frame and a 150 ms stall mid-utterance):
+  every check passed. A 0.35 s slice of real speech ("Haan.", 320 ms of speech) while the agent talked
+  → ignored, no clearAudio, Gemini never got "Haan."; 0.5 s of loud line noise → not even a VAD start;
+  a real interruption ("Haan haan, bas itna hi…") → accepted at 480 ms of speech, clearAudio about
+  0.5 s after the caller's audio began (0.84 s after the sim's step began, which includes ~0.3 s of
+  the sim loading its wav), Plivo-side queue flushed only 0.2 s. Playback holes ≥ 40 ms: none in the
+  sim leg, 0 underruns in the server record, max 219 ms ahead. One Vartaloop socket for all 8
+  utterances; the next sentence was queued while one streamed.
+- Real API: Vartaloop warm vs fresh socket (above). Gemini timings are from the earlier read-only
+  notes (artifacts/latency-notes-from-cancelled-task.md); re-running them was declined by the reviewer.
+
+### Not verified (honest)
+
+- **No real phone call** with these changes: the gate's thresholds, the 200 ms lead over the
+  Cloudflare tunnel, and Plivo's behaviour with paced audio are untested on real audio. If calls sound
+  choppy, raise `AUDIO_LEAD_MS` (e.g. 400) or set it to 0 for the old send-everything behaviour.
+- A real cough is speech-like; the sim used white noise. A cough shorter than 450 ms is ignored by
+  the rule, a long one would cut.
+- The 2 ms tail fade is not checked by ear.
+- Whether Gemini's hedged request helps on this key is unmeasured until the next real calls (look at
+  `OpenAILLM: first bytes after … (request 2)` in the journal).
