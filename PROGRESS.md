@@ -253,3 +253,15 @@ clause instead of the first sentence would gain almost nothing; it was not done.
 - The 2 ms tail fade is not checked by ear.
 - Whether Gemini's hedged request helps on this key is unmeasured until the next real calls (look at
   `OpenAILLM: first bytes after … (request 2)` in the journal).
+
+### Deploy status (20:10)
+
+- Built: target/release/plivo_voice_server (20:05, includes the outbound task's code). Local commit
+  97d1a4b on `plivo-soniox-vartaloop` (src, Cargo files, PROGRESS.md; calls/ and artifacts/ left out).
+  That commit also contains the outbound task's uncommitted source, as both live in the same files.
+- **Not deployed:** `systemctl --user restart voice-agent-rust` was declined by the command reviewer.
+  The live service (started 19:23) still runs the build the outbound task deployed. To go live:
+  `systemctl --user restart voice-agent-rust` while /health shows active_calls 0.
+- Rollback after deploying: the outbound build is target/release/plivo_voice_server.next (most likely
+  what ran from 19:23); plivo_voice_server.prev-latency is the older pre-outbound build (17:52).
+  Copy one over target/release/plivo_voice_server and restart.
