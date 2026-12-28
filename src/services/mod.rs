@@ -18,6 +18,8 @@ pub mod tts;
     feature = "stt-gnani",
     feature = "stt-sarvam",
     feature = "stt-60db",
+    feature = "stt-soniox",
+    feature = "stt-plivo",
 ))]
 pub use stt::core::{
     AudioFrontend, AudioSpec, Handshake, InterimPolicy, NoiseBackend, Outgoing, SttCoreConfig,

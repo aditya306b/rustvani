@@ -16,6 +16,12 @@ pub mod sarvam_rest;
 pub mod sarvam_stream;
 /// One-shot synthesis (`TtsSynthesizer`), the shape dubbing needs; always compiled.
 pub mod synth;
+/// A pipeline TTS processor for any `TtsSynthesizer`; always compiled.
+pub mod synth_handler;
+#[cfg(feature = "tts-vartaloop")]
+pub mod vartaloop;
+#[cfg(feature = "tts-pocket")]
+pub mod pocket;
 
 #[cfg(feature = "tts-deepgram")]
 pub use deepgram::{DeepgramEncoding, DeepgramTtsConfig, DeepgramTtsHandler};
@@ -28,3 +34,8 @@ pub use sarvam_rest::{SarvamRestTts, SarvamRestTtsConfig};
 #[cfg(feature = "tts-sarvam")]
 pub use sarvam_stream::{SarvamStreamTts, SarvamStreamTtsConfig};
 pub use synth::{Pcm, PcmChunks, TtsSynthesizer};
+pub use synth_handler::{SynthTtsConfig, SynthTtsHandler};
+#[cfg(feature = "tts-vartaloop")]
+pub use vartaloop::{VartaloopTts, VartaloopTtsConfig};
+#[cfg(feature = "tts-pocket")]
+pub use pocket::{PocketTts, PocketTtsConfig};

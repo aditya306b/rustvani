@@ -660,6 +660,18 @@ async fn handle_message<P: SttProvider>(msg: WsMessage<'_>, ctx: &Arc<RxCtx<P>>)
             finalize(None, None, audio_ms, ctx).await;
         }
 
+        SttEvent::Segment { text, language } => {
+            let text = text.trim();
+            if !text.is_empty() {
+                let mut td = TranscriptionData::new(text, "", timestamp());
+                td.language = language;
+                td.finalized = true;
+                if let Err(e) = ctx.gate.on_segment(&ctx.processor, td).await {
+                    log::error!("{}: gate segment emission failed: {}", name, e);
+                }
+            }
+        }
+
         SttEvent::Partial { text, language } => {
             if ctx.interim_policy == InterimPolicy::Emit {
                 let text = text.trim();
@@ -810,6 +822,10 @@ mod tests {
                     audio_ms: Some(500.0),
                 },
                 Some(("error", m)) => SttEvent::Error(m.to_string()),
+                Some(("segment", text)) => SttEvent::Segment {
+                    text: text.to_string(),
+                    language: Some("hi".into()),
+                },
                 _ if t == "empty" => SttEvent::EmptyFinal { audio_ms: Some(40.0) },
                 _ => SttEvent::Ignore,
             }
@@ -978,6 +994,70 @@ mod tests {
             }
             other => panic!("expected a bundled VadStop, got {other:?}"),
         }
+    }
+
+    fn stop_text(f: &Frame) -> Option<String> {
+        match &f.inner {
+            FrameInner::System(SystemFrame::VADUserStoppedSpeaking { transcript, .. }) => {
+                Some(transcript.as_ref().map(|t| t.text.clone()).unwrap_or_default())
+            }
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn segments_before_the_stop_are_standalone_transcripts() {
+        let (c, gate, captured) = ctx(InterimPolicy::Drop).await;
+        recv("segment:namaste", &c).await;
+        gate.on_vad_stop(Frame::vad_user_stopped_speaking(0.0, 0.0), 0.0);
+        recv("final:kaise ho", &c).await;
+        let frames = captured.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].name(), "TranscriptionFrame");
+        assert_eq!(stop_text(&frames[1]).as_deref(), Some("kaise ho"));
+    }
+
+    #[tokio::test]
+    async fn segments_after_the_stop_ride_it_with_the_closing_final() {
+        let (c, gate, captured) = ctx(InterimPolicy::Drop).await;
+        gate.on_vad_stop(Frame::vad_user_stopped_speaking(0.0, 0.0), 0.0);
+        recv("segment:Adi se", &c).await;
+        recv("segment:baat", &c).await;
+        assert!(captured.lock().unwrap().is_empty(), "held, not pushed, while the stop is pending");
+        recv("final:ho sakti hai?", &c).await;
+        let frames = captured.lock().unwrap();
+        assert_eq!(frames.len(), 1, "one frame: no lane race");
+        assert_eq!(stop_text(&frames[0]).as_deref(), Some("Adi se baat ho sakti hai?"));
+    }
+
+    #[tokio::test]
+    async fn held_segments_ride_an_empty_final_and_the_timeout() {
+        let (c, gate, captured) = ctx(InterimPolicy::Drop).await;
+        gate.on_vad_stop(Frame::vad_user_stopped_speaking(0.0, 0.0), 0.0);
+        recv("segment:haan", &c).await;
+        recv("empty", &c).await;
+        assert_eq!(stop_text(&captured.lock().unwrap()[0]).as_deref(), Some("haan"));
+
+        let (c, gate, captured) = ctx(InterimPolicy::Drop).await;
+        let gen = gate.on_vad_stop(Frame::vad_user_stopped_speaking(0.0, 0.0), 0.0);
+        recv("segment:theek hai", &c).await;
+        gate.clone().release_pending_after(c.processor.clone(), gen, Duration::from_millis(1)).await;
+        assert_eq!(stop_text(&captured.lock().unwrap()[0]).as_deref(), Some("theek hai"));
+    }
+
+    #[tokio::test]
+    async fn held_segments_merge_into_the_turn_on_barge_in() {
+        let (c, gate, captured) = ctx(InterimPolicy::Drop).await;
+        gate.on_vad_stop(Frame::vad_user_stopped_speaking(0.0, 0.0), 0.0);
+        recv("segment:ek minute", &c).await;
+        gate.on_vad_start(&c.processor, Frame::vad_user_started_speaking(0.0, 0.0), FrameDirection::Downstream)
+            .await
+            .unwrap();
+        let frames = captured.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].name(), "VADUserStartedSpeakingFrame");
+        assert_eq!(frames[1].name(), "TranscriptionFrame");
+        assert!(gate.inner.lock().unwrap().pending_segments.is_empty());
     }
 
     #[tokio::test]

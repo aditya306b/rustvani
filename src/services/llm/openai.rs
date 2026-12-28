@@ -62,12 +62,24 @@ pub struct OpenAILLMConfig {
     pub seed: Option<i64>,
     pub max_completion_tokens: Option<u32>,
     pub service_tier: Option<String>,
+    /// `reasoning_effort` for reasoning models. Gemini's OpenAI-compatible
+    /// endpoint maps `"none"` to a zero thinking budget on 2.5 Flash, which a
+    /// voice agent wants (thinking adds seconds before the first word).
+    pub reasoning_effort: Option<String>,
     /// Maximum number of recursive tool call rounds. Prevents infinite loops.
     pub max_tool_rounds: usize,
     /// Context window size for this model in tokens. `None` falls back to
     /// the hardcoded table in `resolve_context_window_tokens()`. Set
     /// explicitly to override for custom or self-hosted models.
     pub context_window_tokens: Option<usize>,
+    /// If no response bytes have come this long after the request was sent,
+    /// send the same request again and use whichever answers first (a hedged
+    /// request: cuts the occasional multi-second stall of a hosted model).
+    /// `None` = never.
+    pub hedge_after_ms: Option<u64>,
+    /// Give up on a stream that sends nothing for this long (an error is
+    /// logged and pushed instead of the call waiting in silence). `None` = never.
+    pub stall_timeout_ms: Option<u64>,
 }
 
 /// Hardcoded context windows for common models. Returns `None` for unknowns —
@@ -106,8 +118,11 @@ impl Default for OpenAILLMConfig {
             seed: None,
             max_completion_tokens: None,
             service_tier: None,
+            reasoning_effort: None,
             max_tool_rounds: 5,
             context_window_tokens: None,
+            hedge_after_ms: None,
+            stall_timeout_ms: None,
         }
     }
 }
@@ -140,6 +155,8 @@ struct ChatRequest {
     max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -404,6 +421,50 @@ impl OpenAILLMHandler {
         FrameProcessor::new("OpenAILLM", Box::new(self), false)
     }
 
+    /// Opens (and pools) the HTTPS connection before the first real request,
+    /// so the first turn of a call doesn't pay the TLS handshake. Spawn the
+    /// returned future at call start; its result doesn't matter.
+    pub fn warm_up(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let client = self.client.clone();
+        let url = format!("{}/models", self.config.base_url.trim_end_matches('/'));
+        let key = self.config.api_key.clone();
+        async move {
+            let t = std::time::Instant::now();
+            match client.get(&url).header("Authorization", format!("Bearer {key}")).timeout(std::time::Duration::from_secs(5)).send().await {
+                Ok(r) => {
+                    let _ = r.bytes().await;
+                    log::info!("OpenAILLM: connection warmed in {} ms", t.elapsed().as_millis());
+                }
+                Err(e) => log::warn!("OpenAILLM: warm-up failed: {}", e.without_url()),
+            }
+        }
+    }
+
+    /// Sends the request and waits for the first bytes of the body.
+    async fn open_stream(
+        client: Client,
+        url: String,
+        key: String,
+        body: serde_json::Value,
+    ) -> Result<(std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>, Option<reqwest::Result<bytes::Bytes>>)> {
+        let response = client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", key))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| PipecatError::pipeline(format!("OpenAILLM: request failed: {}", e.without_url())))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(PipecatError::pipeline(format!("OpenAILLM: HTTP {} — {}", status, body)));
+        }
+        let mut stream: std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> = Box::pin(response.bytes_stream());
+        let first = stream.next().await;
+        Ok((stream, first))
+    }
+
     // -----------------------------------------------------------------------
     // Lifecycle helpers
     // -----------------------------------------------------------------------
@@ -503,6 +564,7 @@ impl OpenAILLMHandler {
             seed: self.config.seed,
             max_completion_tokens: self.config.max_completion_tokens,
             service_tier: self.config.service_tier.clone(),
+            reasoning_effort: self.config.reasoning_effort.clone(),
             tools,
             tool_choice,
             // Request usage counts in the final streaming chunk.
@@ -513,24 +575,34 @@ impl OpenAILLMHandler {
             },
         };
 
-        let response = self.client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| PipecatError::pipeline(format!("OpenAILLM: request failed: {}", e)))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(PipecatError::pipeline(
-                format!("OpenAILLM: HTTP {} — {}", status, body),
-            ));
-        }
-
-        let mut stream = response.bytes_stream();
+        let body = serde_json::to_value(&body).map_err(|e| PipecatError::pipeline(format!("OpenAILLM: body: {e}")))?;
+        let sent = std::time::Instant::now();
+        let open = |n: u32| {
+            let (c, u, k, b) = (self.client.clone(), url.clone(), self.config.api_key.clone(), body.clone());
+            async move { (n, Self::open_stream(c, u, k, b).await) }
+        };
+        let first_try = open(1);
+        tokio::pin!(first_try);
+        let (which, opened) = match self.config.hedge_after_ms {
+            None => first_try.await,
+            Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), &mut first_try).await {
+                Ok(r) => r,
+                Err(_) => {
+                    log::warn!("OpenAILLM: no answer after {ms} ms; sending a second request");
+                    let second = open(2);
+                    tokio::pin!(second);
+                    // First good answer wins; if one fails, wait for the other.
+                    tokio::select! {
+                        r = &mut first_try => if r.1.is_ok() { r } else { second.await },
+                        r = &mut second => if r.1.is_ok() { r } else { first_try.await },
+                    }
+                }
+            },
+        };
+        let (mut stream, first) = opened?;
+        log::info!("OpenAILLM: first bytes after {} ms (request {which})", sent.elapsed().as_millis());
+        let mut pending_first = first;
+        let stall = self.config.stall_timeout_ms.map(std::time::Duration::from_millis);
         let mut buffer = String::new();
         let mut tool_accum: HashMap<u32, PartialToolCall> = HashMap::new();
         let mut last_usage: Option<(u32, u32)> = None;
@@ -539,7 +611,25 @@ impl OpenAILLMHandler {
         let mut billing_guard =
             LlmBillingGuard::new(self.billing.clone(), self.config.model.clone(), est_input_tokens);
 
-        'outer: while let Some(chunk) = stream.next().await {
+        'outer: loop {
+            let chunk = match pending_first.take() {
+                Some(c) => c,
+                None => {
+                    let next = match stall {
+                        Some(d) => match tokio::time::timeout(d, stream.next()).await {
+                            Ok(n) => n,
+                            Err(_) => {
+                                return Err(PipecatError::pipeline(format!("OpenAILLM: stream stalled for {} ms", d.as_millis())));
+                            }
+                        },
+                        None => stream.next().await,
+                    };
+                    match next {
+                        Some(c) => c,
+                        None => break 'outer,
+                    }
+                }
+            };
             let bytes = chunk.map_err(|e| {
                 PipecatError::pipeline(format!("OpenAILLM: stream read error: {}", e))
             })?;

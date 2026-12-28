@@ -89,6 +89,10 @@ pub(crate) struct GateInner {
     pub(crate) ledger: VecDeque<LedgerEntry>,
     /// Audio ms sent so far for the currently open turn.
     pub(crate) current_sent_ms: f64,
+    /// Final text that arrived as [`SttEvent::Segment`](super::SttEvent::Segment)
+    /// while a stop was pending: it rides the released stop together with the
+    /// closing transcript, so no separate frame can race the stop.
+    pub(crate) pending_segments: Vec<String>,
 }
 
 /// Outcome of processing one final-transcript event through the gate.
@@ -123,6 +127,7 @@ impl TurnGate {
                 pre_roll_cap: cap,
                 ledger: VecDeque::new(),
                 current_sent_ms: 0.0,
+                pending_segments: Vec::new(),
             }),
             sample_rate,
         })
@@ -144,9 +149,10 @@ impl TurnGate {
     ) -> Result<Vec<i16>> {
         let _emit = self.emit.lock().await;
 
-        let (dropped, epoch, pre_roll) = {
+        let (dropped, epoch, pre_roll, merged) = {
             let mut s = self.inner.lock().unwrap();
             let dropped = s.pending_stop.take().is_some();
+            let merged = std::mem::take(&mut s.pending_segments);
             if dropped {
                 // Disarm the timer that was guarding the dropped stop.
                 s.timeout_gen = s.timeout_gen.wrapping_add(1);
@@ -155,7 +161,7 @@ impl TurnGate {
             s.speaking = true;
             let pre: Vec<i16> = s.pre_roll.drain(..).collect();
             s.current_sent_ms = self.ms_of(pre.len());
-            (dropped, s.epoch, pre)
+            (dropped, s.epoch, pre, merged)
         };
 
         if dropped {
@@ -169,6 +175,11 @@ impl TurnGate {
         }
 
         processor.push_frame(frame, direction).await?;
+        // Barge-in merge: text held for the dropped stop belongs to the turn
+        // that continues, after its VadStart.
+        if let Some(td) = joined_segments(merged, None) {
+            processor.push_frame(Frame::transcription(td), FrameDirection::Downstream).await?;
+        }
         Ok(pre_roll)
     }
 
@@ -234,16 +245,18 @@ impl TurnGate {
     ) -> Result<TranscriptOutcome> {
         let _emit = self.emit.lock().await;
 
-        let (stop, father, consumed_ms) = {
+        let (stop, father, consumed_ms, segments) = {
             let mut s = self.inner.lock().unwrap();
             let stop = s.pending_stop.take();
             if stop.is_some() {
                 // Disarm the release timer for this stash.
                 s.timeout_gen = s.timeout_gen.wrapping_add(1);
             }
+            let segments = std::mem::take(&mut s.pending_segments);
             let (father, consumed) = consume_ledger(&mut s, server_ms);
-            (stop, father, consumed)
+            (stop, father, consumed, segments)
         };
+        let data = joined_segments(segments, data);
 
         let released = stop.is_some();
         match stop {
@@ -276,6 +289,28 @@ impl TurnGate {
         })
     }
 
+    /// A final piece of text that does not end the turn
+    /// ([`SttEvent::Segment`](super::SttEvent::Segment)). With no stop pending
+    /// it is a standalone mid-turn transcript; with one pending it is held and
+    /// bundled onto the stop when the closing transcript (or the timeout)
+    /// releases it.
+    pub async fn on_segment(&self, processor: &FrameProcessor, data: TranscriptionData) -> Result<()> {
+        let _emit = self.emit.lock().await;
+        let held = {
+            let mut s = self.inner.lock().unwrap();
+            if s.pending_stop.is_some() {
+                s.pending_segments.push(data.text.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if !held {
+            processor.push_frame(Frame::transcription(data), FrameDirection::Downstream).await?;
+        }
+        Ok(())
+    }
+
     /// Timeout fallback: release the pending stop if — and only if — it is
     /// still the same stash this timer was armed for (generation guard).
     pub async fn release_pending_after(
@@ -287,18 +322,29 @@ impl TurnGate {
         tokio::time::sleep(after).await;
         let _emit = self.emit.lock().await;
 
-        let stop = {
+        let (stop, segments) = {
             let mut s = self.inner.lock().unwrap();
             if s.timeout_gen == gen {
-                s.pending_stop.take()
+                let stop = s.pending_stop.take();
+                let segs = if stop.is_some() { std::mem::take(&mut s.pending_segments) } else { Vec::new() };
+                (stop, segs)
             } else {
-                None
+                (None, Vec::new())
             }
         };
 
         match stop {
             Some(frame) => {
-                log::warn!("TurnGate: no transcript within timeout — releasing VadStop anyway");
+                let frame = match joined_segments(segments, None) {
+                    Some(td) => {
+                        log::info!("TurnGate: no closing transcript within timeout — releasing VadStop with the segments heard");
+                        frame.with_vad_stop_transcript(td)
+                    }
+                    None => {
+                        log::warn!("TurnGate: no transcript within timeout — releasing VadStop anyway");
+                        frame
+                    }
+                };
                 let _ = processor.push_frame(frame, FrameDirection::Downstream).await;
             }
             None => {
@@ -312,6 +358,7 @@ impl TurnGate {
     pub fn reset(&self) {
         let mut s = self.inner.lock().unwrap();
         s.pending_stop = None;
+        s.pending_segments.clear();
         s.timeout_gen = s.timeout_gen.wrapping_add(1);
         s.speaking = false;
         s.pre_roll.clear();
@@ -574,5 +621,31 @@ mod tests {
         let (father, _) = consume_ledger(&mut s, Some(1200.0));
         assert_eq!(father, Some(9));
         assert!((s.current_sent_ms - 1800.0).abs() < 0.001);
+    }
+}
+
+/// Join held segment texts with an optional closing transcript into one
+/// finalized transcript (the closing one's language and timestamp win).
+fn joined_segments(segments: Vec<String>, closing: Option<TranscriptionData>) -> Option<TranscriptionData> {
+    if segments.is_empty() {
+        return closing;
+    }
+    let mut parts: Vec<String> = segments;
+    let mut td = match closing {
+        Some(td) => {
+            parts.push(td.text.clone());
+            td
+        }
+        None => {
+            let mut td = TranscriptionData::new(String::new(), "", super::util::timestamp());
+            td.finalized = true;
+            td
+        }
+    };
+    td.text = parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+    if td.text.is_empty() {
+        None
+    } else {
+        Some(td)
     }
 }

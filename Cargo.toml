@@ -37,6 +37,9 @@ serializer-twilio = ["dep:reqwest", "transport-websocket"]
 # pulls a large dep tree and needs a C build toolchain (audiopus/libopus → cmake
 # + a C compiler; MSVC on Windows). Reuses the already-optional axum/tower-http
 # used by the WS transport.
+# Plivo bidirectional audio streaming: serializer + X-Plivo-Signature-V3 checks
+# (hmac/sha2) + REST hang-up (reqwest).
+serializer-plivo = ["dep:reqwest", "dep:hmac", "dep:sha2", "transport-websocket"]
 vaniwebrtc = ["dep:webrtc", "dep:audiopus", "dep:axum", "dep:tower-http"]
 
 # Services
@@ -44,6 +47,10 @@ stt-sarvam = ["dep:tokio-tungstenite"]
 stt-60db = ["dep:tokio-tungstenite"]
 stt-deepgram = ["dep:tokio-tungstenite"]
 stt-gnani = ["dep:tokio-tungstenite"]
+# Soniox real-time STT (stt-rt-v6), Hindi+English code-switching.
+stt-soniox = ["dep:tokio-tungstenite"]
+# Plivo's own real-time STT (mayna-v1), Deepgram-style protocol.
+stt-plivo = ["dep:tokio-tungstenite"]
 llm-openai = ["dep:reqwest"]
 # Sarvam chat-completions (HTTP + SSE). Previously gated on `stt-sarvam`, which
 # only worked while that feature happened to carry reqwest; Sarvam STT is a
@@ -56,6 +63,10 @@ tts-sarvam = ["dep:tokio-tungstenite", "dep:reqwest"]
 # trait are always compiled; only this backend needs reqwest.
 translate-sarvam = ["dep:reqwest"]
 tts-piper = ["dep:ort"]
+# Vartaloop streaming Hindi/Hinglish TTS (WebSocket, PCM16 24 kHz).
+tts-vartaloop = ["dep:tokio-tungstenite"]
+# Kyutai Pocket TTS through a local HTTP bridge (tools/pocket_bridge.py).
+tts-pocket = ["dep:reqwest"]
 
 # Dhara conversation flow system.
 #
@@ -113,6 +124,10 @@ audiopus        = { version = "0.2",  optional = true }
 # HTTP client (LLM + STT services)
 reqwest         = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "http2"], optional = true }
 
+# HMAC-SHA256 for Plivo signature validation
+hmac            = { version = "0.12", optional = true }
+sha2            = { version = "0.10", optional = true }
+
 # Error types. Not optional: `PipecatError` in src/error/mod.rs derives
 # thiserror::Error and is compiled in every configuration, so gating this behind
 # a feature makes the crate uncompilable without that feature.
@@ -144,6 +159,22 @@ tokio      = { version = "1", features = ["full", "test-util"] }
 # `src/bin/*.rs` under the default feature set and fails on the ones that use a
 # gated service. `required-features` makes cargo skip them instead.
 # ---------------------------------------------------------------------------
+[[bin]]
+name = "plivo_voice_server"
+required-features = ["serializer-plivo", "llm-openai", "stt-plivo", "stt-soniox", "tts-vartaloop", "tts-pocket"]
+
+[[bin]]
+name = "plivo_sim"
+required-features = ["serializer-plivo", "llm-openai", "stt-plivo", "stt-soniox", "tts-vartaloop", "tts-pocket"]
+
+[[bin]]
+name = "plivo_call"
+required-features = ["serializer-plivo", "llm-openai", "stt-plivo", "stt-soniox", "tts-vartaloop", "tts-pocket"]
+
+[[bin]]
+name = "rv_check"
+required-features = ["serializer-plivo", "llm-openai", "stt-plivo", "stt-soniox", "tts-vartaloop", "tts-pocket"]
+
 [[bin]]
 name = "vaniwebrtc_server"
 # Uses SarvamTtsHandler in addition to the WebRTC transport.

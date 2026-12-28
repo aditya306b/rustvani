@@ -244,6 +244,32 @@ impl FrameHandler for BaseOutputTransport {
                 processor.push_frame(frame, direction).await?;
             }
 
+            // ---- End of a reply: send its last partial chunk ----
+            // (padded with silence and faded over its last 2 ms; dropping it
+            // cut every reply's tail mid-waveform, a click on the line)
+            FrameInner::Control(crate::frames::ControlFrame::LLMFullResponseEnd) => {
+                let tail: Vec<u8> = std::mem::take(&mut *self.state.audio_buffer.lock().unwrap());
+                let chunk_size = self.state.chunk_size.load(Ordering::Relaxed) as usize;
+                if !tail.is_empty() && chunk_size > 0 && self.is_output_alive() {
+                    let mut samples: Vec<i16> = tail.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                    let fade = (chunk_size / 20).max(1).min(samples.len()); // 20 ms chunk → ~2 ms
+                    let n = samples.len();
+                    for (k, s) in samples[n - fade..].iter_mut().enumerate() {
+                        let g = 1.0 - (k + 1) as f32 / fade as f32;
+                        *s = (*s as f32 * g) as i16;
+                    }
+                    let mut out: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    out.resize(chunk_size, 0);
+                    self.try_send_output(OutputMessage::Audio(out));
+                }
+                if self.state.bot_speaking.swap(false, Ordering::Relaxed) {
+                    processor
+                        .push_frame(Frame::bot_stopped_speaking(), FrameDirection::Upstream)
+                        .await?;
+                }
+                processor.push_frame(frame, direction).await?;
+            }
+
             // ---- End / Cancel ----
             FrameInner::Control(_) | FrameInner::System(SystemFrame::Cancel { .. }) => {
                 self.state.audio_buffer.lock().unwrap().clear();

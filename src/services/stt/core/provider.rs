@@ -103,6 +103,16 @@ pub enum SttEvent {
         language: Option<String>,
         audio_ms: Option<f64>,
     },
+    /// Final text that does **not** end the turn — a provider that confirms
+    /// words as it goes (Soniox's `is_final` tokens, Deepgram-style
+    /// `is_final` results without `speech_final`). It never claims the pending
+    /// stop: while one is pending the text is held and bundled onto it with the
+    /// closing [`Final`](Self::Final)/[`EmptyFinal`](Self::EmptyFinal); with
+    /// none pending it is pushed as a standalone finalized transcript.
+    Segment {
+        text: String,
+        language: Option<String>,
+    },
     /// The provider answered our finalize with no text. This still closes the
     /// turn — otherwise the gate would sit on the stop until its timeout.
     EmptyFinal { audio_ms: Option<f64> },

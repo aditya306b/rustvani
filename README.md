@@ -1005,6 +1005,49 @@ The live tests (`sarvam_translate_live`, `sarvam_rest_tts_live`, `sarvam_stream_
 
 Run a binary with `cargo run --bin <name> --features <…>`; each file's header lists its environment variables.
 
+### Outbound calls: how to place one
+
+`plivo_voice_server` (the Plivo phone agent; see `PROGRESS.md`) can also call someone. It takes a
+call request on its **local** port only: `POST /call` and `GET /calls/{sid}` are not reachable
+through the Cloudflare tunnel, which passes only `/plivo/answer…`, `/plivo/hangup`,
+`/plivo/stream-status` and `/plivo/ws/…`.
+
+Place a call with the CLI (it reads `CONTROL_TOKEN` from `../voice-agent/.env`, the file the
+systemd service reads, and never prints it):
+
+```
+target/release/plivo_call --to +9198xxxxxxxx --goal "Tell Rahul that Adi will reach the cafe at 8 pm, and ask if 8 pm works"
+```
+
+Options: `--info "…"` (facts the agent may share), `--persona outbound` (a file in `prompts/`),
+`--confirm` (needed for a number not in `OUTBOUND_ALLOWLIST`), `--no-wait`, `--server URL`
+(default `http://127.0.0.1:7390`), `--env-file PATH`. It prints the opening line, waits, then
+prints the outcome: summary, whether the goal was met, a message for Adi, and the record's path in `calls/`.
+
+Or with plain HTTP from this machine (`X-Control-Token` header, JSON body
+`{"to", "goal", "info"?, "persona"?, "confirm"?}`; the reply has `session`, `opening`, `plivo`).
+
+What the server checks before dialling: the token (constant-time compare; 401), E.164 (`+91…`;
+400), the number starts with `OUTBOUND_COUNTRY_PREFIXES` (default `+91`, as Plivo India needs both
+legs in India; 400), a goal and a valid persona (400), `OUTBOUND_ALLOWLIST` or `confirm` (403),
+`OUTBOUND_HOURS` in IST (default `09:00-21:00`; 403), Plivo settings present (503), and at most
+`OUTBOUND_MAX_PER_HOUR` calls (default 5; 429). It then has Gemini write a short opening (it must
+say an AI assistant is calling for Adi; if the model leaves that out, the server puts it in
+front), and calls Plivo's Call API (`POST /v1/Account/{id}/Call/`, from `PLIVO_NUMBER`, answer URL
+`PUBLIC_BASE_URL/plivo/answer/{sid}`, `time_limit` = `MAX_CALL_SECONDS` + 30, `ring_timeout` 45).
+
+On the call: the callee's first "Hello?" is let through without a reply, the opening is spoken,
+then the outbound persona (`prompts/outbound.md`, with the goal and info filled in) runs the call
+and ends it with `[END]`. Silence prompts, the slow-LLM filler and the max-duration goodbye work as
+on inbound calls. After hang-up, one Gemini call writes `outcome` (`summary`, `goal_achieved`,
+`caller_name`, `message_for_owner`, `follow_up`) into `calls/<time>-outbound-<sid>.json`. A call
+nobody answers is closed by Plivo's hangup callback as `end_reason: "not_answered"`.
+
+Settings (env): `CONTROL_TOKEN`, `PLIVO_NUMBER`, `OUTBOUND_ALLOWLIST` (comma-separated E.164),
+`OUTBOUND_MAX_PER_HOUR`, `OUTBOUND_HOURS`, `UTC_OFFSET_MINUTES` (330), `OUTBOUND_COUNTRY_PREFIXES`,
+`RING_TIMEOUT`, `OUTBOUND_PERSONA`, plus for every call `SILENCE_PROMPT_SECONDS` (8),
+`SILENCE_PROMPTS_BEFORE_HANGUP` (2), `FILLER_AFTER_MS` (1200; 0 = off), `FILLER_TEXTS`, `GREETING`.
+
 ---
 
 ## Documentation

@@ -11,8 +11,16 @@
 
 pub mod g711;
 pub mod twilio;
+#[cfg(feature = "serializer-plivo")]
+pub mod plivo;
+#[cfg(feature = "serializer-plivo")]
+pub mod plivo_signature;
 
 pub use twilio::{TwilioFrameSerializer, TwilioInputParams, TwilioStart};
+#[cfg(feature = "serializer-plivo")]
+pub use plivo::{plivo_hang_up, PlivoCredentials, PlivoFrameSerializer, PlivoInputParams, PlivoStart};
+#[cfg(feature = "serializer-plivo")]
+pub use plivo_signature::validate_v3_signature as validate_plivo_signature;
 
 use async_trait::async_trait;
 

@@ -115,6 +115,8 @@ pub use serializers::{
     feature = "stt-gnani",
     feature = "stt-sarvam",
     feature = "stt-60db",
+    feature = "stt-soniox",
+    feature = "stt-plivo",
 ))]
 pub use services::{
     AudioFrontend, AudioSpec, Handshake, InterimPolicy, NoiseBackend, Outgoing, SttCoreConfig,

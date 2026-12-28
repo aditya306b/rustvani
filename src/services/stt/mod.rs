@@ -13,6 +13,8 @@
     feature = "stt-gnani",
     feature = "stt-sarvam",
     feature = "stt-60db",
+    feature = "stt-soniox",
+    feature = "stt-plivo",
 ))]
 pub mod core;
 
@@ -21,6 +23,8 @@ pub mod core;
     feature = "stt-gnani",
     feature = "stt-sarvam",
     feature = "stt-60db",
+    feature = "stt-soniox",
+    feature = "stt-plivo",
 ))]
 pub use core::{
     AudioFrontend, AudioSpec, Handshake, InterimPolicy, NoiseBackend, Outgoing, SttCoreConfig,
@@ -39,6 +43,15 @@ pub mod sarvam;
 pub mod sarvam_realtime;
 #[cfg(feature = "stt-60db")]
 pub mod sixtydb;
+#[cfg(feature = "stt-soniox")]
+pub mod soniox;
+#[cfg(feature = "stt-plivo")]
+pub mod plivo;
+
+#[cfg(feature = "stt-soniox")]
+pub use soniox::{SonioxRegion, SonioxSttConfig, SonioxSttHandler};
+#[cfg(feature = "stt-plivo")]
+pub use plivo::{PlivoSttConfig, PlivoSttHandler};
 
 #[cfg(feature = "stt-deepgram")]
 pub use deepgram::{DeepgramSttConfig, DeepgramSttHandler};
